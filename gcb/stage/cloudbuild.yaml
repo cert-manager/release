@@ -3,7 +3,7 @@ timeout: 14400s
 steps:
 
 ## Clone & checkout the cert-manager repository
-- name: gcr.io/cloud-builders/git@sha256:f4f6ee66fec36aa42afc6a8f21c42622839e132caa94cd126d1583f584f4aedd
+- name: gcr.io/cloud-builders/git@sha256:ff67d723885e5420065449fc0d029beb45fd969a5bf4080d2702e50a39823f59
   dir: "go/src/github.com/cert-manager/cert-manager"
   entrypoint: bash
   args:
