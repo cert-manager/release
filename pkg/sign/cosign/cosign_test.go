@@ -55,7 +55,6 @@ const (
 )
 
 func TestSignArgs(t *testing.T) {
-	// These flags match hack/push_and_sign_chart.sh.
 	assert.Equal(t, []string{
 		"sign",
 		"--key", testKeyCosign,
@@ -67,7 +66,6 @@ func TestSignArgs(t *testing.T) {
 }
 
 func TestVerifyArgs(t *testing.T) {
-	// These flags match hack/push_and_sign_chart.sh.
 	assert.Equal(t, []string{
 		"verify",
 		"--key", testKeyCosign,
