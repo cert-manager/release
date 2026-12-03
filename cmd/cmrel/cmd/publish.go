@@ -27,6 +27,7 @@ import (
 	flag "github.com/spf13/pflag"
 	"google.golang.org/api/cloudbuild/v1"
 
+	gcbconfig "github.com/cert-manager/release/gcb"
 	"github.com/cert-manager/release/pkg/gcb"
 	"github.com/cert-manager/release/pkg/release"
 	"github.com/cert-manager/release/pkg/releaseref"
@@ -46,6 +47,11 @@ It can only be run by specifying a previously staged build.
 	publishExample = ""
 )
 
+// cmrelPinPlaceholder is the value of _RELEASE_REPO_REF in the embedded
+// publish config. It is not a valid ref, so the GCB job fails if cmrel does
+// not replace it.
+const cmrelPinPlaceholder = "PINNED_CMREL_COMMIT_SHA_REQUIRED"
+
 type publishOptions struct {
 	// The name of the GCS bucket to publish the release to
 	Bucket string
@@ -54,6 +60,7 @@ type publishOptions struct {
 	ReleaseName string
 
 	// The path to the cloudbuild.yaml file used to perform the cert-manager crossbuild
+	// Empty means the config embedded in this binary; see --cloudbuild.
 	CloudBuildFile string
 
 	// Project to run the GCB job in
@@ -74,18 +81,6 @@ type publishOptions struct {
 	// It is used as the repository for manifest lists created for artifacts.
 	PublishedImageRepository string
 
-	// PublishedHelmChartGitHubOwner is the name of the owner of the GitHub repo
-	// for Helm charts.
-	PublishedHelmChartGitHubOwner string
-
-	// PublishedHelmChartGitHubRepo is the name of the GitHub repository for
-	// Helm charts.
-	PublishedHelmChartGitHubRepo string
-
-	// PublishedHelmChartGitHubBranch is the name of the main branch in the
-	// GitHub repository for Helm Charts.
-	PublishedHelmChartGitHubBranch string
-
 	// PublishedGitHubOrg is the org of the repository where the release will
 	// be published to.
 	PublishedGitHubOrg string
@@ -93,6 +88,9 @@ type publishOptions struct {
 	// PublishedGitHubRepo is the repo name in the provided org where the
 	// release will be published to.
 	PublishedGitHubRepo string
+
+	// PublishedHelmChartOCIRegistry is the OCI registry to push Helm charts to
+	PublishedHelmChartOCIRegistry string
 
 	// PublishActions is a list of publishing actions which should be taken,
 	// or else "*" - the default - to mean "all actions"
@@ -121,21 +119,18 @@ type publishOptions struct {
 func (o *publishOptions) AddFlags(fs *flag.FlagSet, markRequired func(string)) {
 	fs.StringVar(&o.Bucket, "bucket", release.DefaultBucketName, "The name of the GCS bucket to publish the release to.")
 	fs.StringVar(&o.ReleaseName, "release-name", "", "Name of the staged release to publish.")
-	fs.StringVar(&o.CloudBuildFile, "cloudbuild", "./gcb/publish/cloudbuild.yaml", "The path to the cloudbuild.yaml file used to publish the release. "+
-		"The default value assumes that this tool is run from the root of the release repository.")
+	fs.StringVar(&o.CloudBuildFile, "cloudbuild", "", cloudBuildFlagHelp)
 	fs.StringVar(&o.Project, "project", release.DefaultReleaseProject, "The GCP project to run the GCB build jobs in.")
 	fs.BoolVar(&o.NoMock, "nomock", false, "Whether to actually publish the release. If false, the command will exit after preparing the release for pushing.")
 	fs.StringVar(&o.PublishedImageRepository, "published-image-repo", release.DefaultImageRepository, "The docker image repository to push the release images & manifest lists to.")
-	fs.StringVar(&o.PublishedHelmChartGitHubOwner, "published-helm-chart-github-owner", release.DefaultHelmChartGitHubOwner, "The name of the owner of the GitHub repo for Helm charts.")
-	fs.StringVar(&o.PublishedHelmChartGitHubRepo, "published-helm-chart-github-repo", release.DefaultHelmChartGitHubRepo, "The name of the GitHub repo for Helm charts.")
-	fs.StringVar(&o.PublishedHelmChartGitHubBranch, "published-helm-chart-github-branch", release.DefaultHelmChartGitHubBranch, "The name of the main branch in the GitHub repository for Helm charts.")
 	fs.StringVar(&o.PublishedGitHubOrg, "published-github-org", release.DefaultGitHubOrg, "The org of the repository where the release wil be published to.")
 	fs.StringVar(&o.PublishedGitHubRepo, "published-github-repo", release.DefaultGitHubRepo, "The repo name in the provided org where the release will be published to.")
+	fs.StringVar(&o.PublishedHelmChartOCIRegistry, "published-helm-chart-oci-registry", defaultHelmOCIRegistry, "The OCI registry to push Helm charts to.")
 	fs.StringVar(&o.SigningKMSKey, "signing-kms-key", defaultKMSKey, "Full name of the GCP KMS key to use for signing.")
-	fs.BoolVar(&o.SkipSigning, "skip-signing", false, "Skip signing container images.")
+	fs.BoolVar(&o.SkipSigning, "skip-signing", false, "Skip signing container images and Helm charts.")
 	fs.BoolVar(&o.AllowInvalidMetadataSignature, "allow-invalid-metadata-signature", false, "Let the publish job proceed when the staged metadata.json signature is missing or invalid, instead of failing. Intended only for the roll-out period before staging signs metadata.json.")
-	fs.StringSliceVar(&o.PublishActions, "publish-actions", []string{"*"}, fmt.Sprintf("Comma-separated list of actions to take, or '*' to do everything. Only meaningful if nomock is set. Order of operations is preserved if given, or is alphabetical by default. Actions can be removed with a prefix of '-'. Options: %s", strings.Join(allPublishActionNames(), ", ")))
-	fs.BoolVar(&o.SkipCmrelPin, "skip-cmrel-pin", false, "Skip pinning the GCB cmrel install to this binary's commit and use the ref set in the cloudbuild.yaml instead. For cmrel development against a pushed dev branch only; do not use for real releases.")
+	fs.StringSliceVar(&o.PublishActions, "publish-actions", []string{"*"}, fmt.Sprintf("Comma-separated list of actions to take, or '*' to do everything. Only meaningful if nomock is set. Operations run in a fixed order: %s. Actions can be removed with a prefix of '-'. Options: %s", strings.Join(publishActionOrder, ", "), strings.Join(allPublishActionNames(), ", ")))
+	fs.BoolVar(&o.SkipCmrelPin, "skip-cmrel-pin", false, "Skip pinning the GCB cmrel install to this binary's commit and use the ref set in the cloudbuild.yaml instead. Needs --cloudbuild, because the embedded config sets no usable ref. For cmrel development against a pushed dev branch only; do not use for real releases.")
 }
 
 func (o *publishOptions) print() {
@@ -146,11 +141,9 @@ func (o *publishOptions) print() {
 	log.Printf("  Project: %q", o.Project)
 	log.Printf("  NoMock: %t", o.NoMock)
 	log.Printf("  PublishedImageRepo: %q", o.PublishedImageRepository)
-	log.Printf("  PublishedHelmChartGitHubRepo: %q", o.PublishedHelmChartGitHubRepo)
-	log.Printf("  PublishedHelmChartGitHubOwner: %q", o.PublishedHelmChartGitHubOwner)
-	log.Printf("  PublishedHelmChartGitHubBranch: %q", o.PublishedHelmChartGitHubBranch)
 	log.Printf("  PublishedGitHubOrg: %q", o.PublishedGitHubOrg)
 	log.Printf("  PublishedGitHubRepo: %q", o.PublishedGitHubRepo)
+	log.Printf("  PublishedHelmChartOCIRegistry: %q", o.PublishedHelmChartOCIRegistry)
 	log.Printf("  PublishActions: %q", strings.Join(o.PublishActions, ","))
 	log.Printf("  AllowInvalidMetadataSignature: %t", o.AllowInvalidMetadataSignature)
 	log.Printf("  SkipCmrelPin: %t", o.SkipCmrelPin)
@@ -200,8 +193,7 @@ func runPublish(rootOpts *rootOptions, o *publishOptions) error {
 	}
 	log.Printf("Release with version %q (%s) will be published", rel.Metadata().ReleaseVersion, rel.Metadata().GitCommitRef)
 
-	log.Printf("DEBUG: Loading cloudbuild.yaml file from %q", o.CloudBuildFile)
-	build, err := gcb.LoadBuild(o.CloudBuildFile)
+	build, err := loadCloudBuild(o.CloudBuildFile, gcbconfig.Publish)
 	if err != nil {
 		return fmt.Errorf("error loading cloudbuild.yaml file: %w", err)
 	}
@@ -225,9 +217,7 @@ func runPublish(rootOpts *rootOptions, o *publishOptions) error {
 	build.Substitutions["_NO_MOCK"] = fmt.Sprintf("%t", o.NoMock)
 	build.Substitutions["_PUBLISHED_GITHUB_ORG"] = o.PublishedGitHubOrg
 	build.Substitutions["_PUBLISHED_GITHUB_REPO"] = o.PublishedGitHubRepo
-	build.Substitutions["_PUBLISHED_HELM_CHART_GITHUB_OWNER"] = o.PublishedHelmChartGitHubOwner
-	build.Substitutions["_PUBLISHED_HELM_CHART_GITHUB_REPO"] = o.PublishedHelmChartGitHubRepo
-	build.Substitutions["_PUBLISHED_HELM_CHART_GITHUB_BRANCH"] = o.PublishedHelmChartGitHubBranch
+	build.Substitutions["_PUBLISHED_HELM_CHART_OCI_REGISTRY"] = o.PublishedHelmChartOCIRegistry
 	build.Substitutions["_PUBLISHED_IMAGE_REPO"] = o.PublishedImageRepository
 	build.Substitutions["_PUBLISH_ACTIONS"] = strings.Join(o.PublishActions, ",")
 	build.Substitutions["_SKIP_SIGNING"] = fmt.Sprintf("%v", o.SkipSigning)
@@ -238,7 +228,10 @@ func runPublish(rootOpts *rootOptions, o *publishOptions) error {
 	// rather than installing cmrel from a mutable ref (e.g. "master") inside the
 	// privileged build. --skip-cmrel-pin opts out for cmrel development.
 	if o.SkipCmrelPin {
-		log.Printf("WARNING: --skip-cmrel-pin set; GCB will install cmrel from %q as set in %q, not pinned to this binary", build.Substitutions["_RELEASE_REPO_REF"], o.CloudBuildFile)
+		if build.Substitutions["_RELEASE_REPO_REF"] == cmrelPinPlaceholder {
+			return fmt.Errorf("--skip-cmrel-pin needs a cloudbuild.yaml that sets _RELEASE_REPO_REF, but it is still the placeholder %q: pass --cloudbuild with a file that sets it to your branch or commit", cmrelPinPlaceholder)
+		}
+		log.Printf("WARNING: --skip-cmrel-pin set; GCB will install cmrel from %q as set in the cloudbuild.yaml, not pinned to this binary", build.Substitutions["_RELEASE_REPO_REF"])
 	} else {
 		repoRef, err := releaseref.Resolve()
 		if err != nil {
