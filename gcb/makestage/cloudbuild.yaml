@@ -25,7 +25,7 @@ timeout: 2700s # 45m
 steps:
 # cert-manager relies on the git checkout to determine release version, among other things
 # By default, gcb only does a shallow clone, so we need to "unshallow" to get more details
-- name: gcr.io/cloud-builders/git@sha256:ff67d723885e5420065449fc0d029beb45fd969a5bf4080d2702e50a39823f59
+- name: gcr.io/cloud-builders/git@sha256:0687840b726438648abe145e0e2413dc7ca660355689ae62108b49b3f63f6cd0
   dir: "go/src/github.com/cert-manager/cert-manager"
   entrypoint: bash
   args:
