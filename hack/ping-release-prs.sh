@@ -24,7 +24,11 @@
 # from the release notes and the pings land on the original PR and its issues.
 #
 # Self-reported issues (where the issue reporter is the same as the PR author)
-# and issues reported by members of the repository's organization are skipped.
+# are skipped, because the reporter is already mentioned on the PR.
+# Maintainers are pinged like everyone else: we all need to test pre-releases.
+#
+# For a pre-release, the comment includes the Helm install command. Pass
+# --feedback-url to ask people to report their results in one place.
 #
 # Idempotent: safe to run multiple times; already-pinged PRs and issues are
 # skipped.
@@ -33,6 +37,8 @@
 #   ping-release-prs.sh --release v1.21.0-beta.0 PR1 PR2 ...
 #   ping-release-prs.sh --release v1.21.0-beta.0 --repo cert-manager/cert-manager PR1 PR2 ...
 #   ping-release-prs.sh --release v1.21.0-beta.0 --dry-run PR1 PR2 ...
+#   ping-release-prs.sh --release v1.21.0-beta.0 --feedback-url https://github.com/cert-manager/cert-manager/issues/NNNN PR1 PR2 ...
+#   ping-release-prs.sh --release v1.21.0-beta.0 --skip-authors user1,user2 PR1 PR2 ...
 #
 # Requirements: gh (GitHub CLI), jq
 
@@ -41,14 +47,18 @@ set -euo pipefail
 RELEASE=""
 REPO="cert-manager/cert-manager"
 DRY_RUN=false
+SKIP_AUTHORS=""
+FEEDBACK_URL=""
 
 usage() {
   cat <<EOF
-Usage: $0 --release VERSION [--repo OWNER/REPO] [--dry-run] PR...
+Usage: $0 --release VERSION [--repo OWNER/REPO] [--dry-run] [--feedback-url URL] [--skip-authors USER,...] PR...
 
   --release VERSION   Release tag to reference (e.g. v1.21.0-beta.0)
   --repo OWNER/REPO   GitHub repository (default: cert-manager/cert-manager)
   --dry-run           Print what would be posted without posting anything
+  --feedback-url URL  Ask people to report their results at URL (e.g. the release tracking issue)
+  --skip-authors LIST Comma-separated GitHub logins whose PRs are not pinged
   --help              Show this help
 EOF
   exit 1
@@ -59,6 +69,8 @@ while [[ $# -gt 0 ]]; do
     --release)  RELEASE="$2";  shift 2 ;;
     --repo)     REPO="$2";     shift 2 ;;
     --dry-run)  DRY_RUN=true;  shift   ;;
+    --skip-authors) SKIP_AUTHORS=",$2,"; shift 2 ;;
+    --feedback-url) FEEDBACK_URL="$2"; shift 2 ;;
     --help|-h)  usage ;;
     *)          break ;;
   esac
@@ -84,12 +96,17 @@ else
   RELEASE_KIND="release"
 fi
 
-# is_org_member USER
-# Returns 0 (true) if USER is a member of the repository's organization.
-# Maintainers already know about the release, so they are not pinged.
-is_org_member() {
-  gh api "orgs/${ORG}/members/$1" --silent 2>/dev/null
-}
+EXTRA=""
+if [[ "$RELEASE_KIND" == "pre-release" ]]; then
+  EXTRA="
+
+To install it with Helm: \`helm install cert-manager oci://quay.io/jetstack/charts/cert-manager --version ${RELEASE} --namespace cert-manager --create-namespace --set crds.enabled=true\`"
+fi
+if [[ -n "$FEEDBACK_URL" ]]; then
+  EXTRA="${EXTRA}
+
+Please report what you find, whether it works or not, in ${FEEDBACK_URL}."
+fi
 
 # has_ping NUMBER
 # Returns 0 (true) if any comment on the issue/PR already contains the release URL.
@@ -113,6 +130,8 @@ post_comment() {
     id=$(gh api "repos/${REPO}/issues/${number}/comments" \
       -f body="$body" --jq '.id')
     echo "    posted comment ${id}"
+    # Stay well under GitHub's secondary rate limit for content creation.
+    sleep 2
   fi
 }
 
@@ -127,12 +146,26 @@ for pr in "$@"; do
   echo "PR #${pr}"
 
   # Fetch PR author and linked closing issues in one call.
-  pr_data=$(gh pr view "$pr" --repo "$REPO" \
-    --json author,closingIssuesReferences \
-    --jq '{author: .author.login, is_bot: (.author.is_bot // false), issues: [.closingIssuesReferences[].number]}')
+  # GraphQL, because gh < 2.47 does not support --json closingIssuesReferences.
+  pr_data=$(gh api graphql -F owner="${ORG}" -F name="${REPO#*/}" -F number="$pr" -f query='
+    query($owner: String!, $name: String!, $number: Int!) {
+      repository(owner: $owner, name: $name) {
+        pullRequest(number: $number) {
+          author { login __typename }
+          closingIssuesReferences(first: 20) { nodes { number } }
+        }
+      }
+    }' --jq '.data.repository.pullRequest | {author: .author.login, is_bot: (.author.__typename == "Bot"), issues: [.closingIssuesReferences.nodes[].number]}')
 
   pr_author=$(echo "$pr_data" | jq -r '.author')
   pr_is_bot=$(echo "$pr_data" | jq -r '.is_bot')
+
+  if [[ "$SKIP_AUTHORS" == *",${pr_author},"* ]]; then
+    echo "  authored by @${pr_author}, in --skip-authors — skipping PR ping"
+    pr_skipped=true
+  else
+    pr_skipped=false
+  fi
 
   # Build the @mention for non-bot authors.
   if [[ "$pr_is_bot" == "true" ]] || [[ "$pr_author" == *"[bot]"* ]]; then
@@ -142,12 +175,14 @@ for pr in "$@"; do
   fi
 
   # Ping the PR itself.
-  if has_ping "$pr"; then
+  if "$pr_skipped"; then
+    :
+  elif has_ping "$pr"; then
     echo "  already pinged — skipping"
   else
     pr_body="${pr_mention}This change has been included in [${RELEASE}](${RELEASE_URL}), which is now published.
 
-If you are able to install the ${RELEASE_KIND} and verify that the change works as expected in your environment, that would be much appreciated. Thank you for the contribution."
+If you are able to install the ${RELEASE_KIND} and verify that the change works as expected in your environment, that would be much appreciated. Thank you for the contribution.${EXTRA}"
     echo "  pinging PR"
     post_comment "$pr" "$pr_body"
   fi
@@ -165,17 +200,13 @@ If you are able to install the ${RELEASE_KIND} and verify that the change works 
       echo "    self-reported by @${issue_reporter} — skipping"
       continue
     fi
-    if is_org_member "$issue_reporter"; then
-      echo "    reported by ${ORG} member @${issue_reporter} — skipping"
-      continue
-    fi
 
     if has_ping "$issue"; then
       echo "    already pinged — skipping"
     else
       issue_body="@${issue_reporter} The fix or feature you requested has been included in [${RELEASE}](${RELEASE_URL}), which is now published.
 
-If you are able to install the ${RELEASE_KIND} and verify that it addresses your use case, that would be much appreciated."
+If you are able to install the ${RELEASE_KIND} and verify that it addresses your use case, that would be much appreciated.${EXTRA}"
       echo "    pinging @${issue_reporter}"
       post_comment "$issue" "$issue_body"
     fi
