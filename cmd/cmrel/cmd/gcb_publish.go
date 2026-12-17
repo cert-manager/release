@@ -121,6 +121,10 @@ type gcbPublishOptions struct {
 	// actually shelling out (and, importantly, to avoid hitting the KMS API).
 	Runner shell.Runner
 
+	// OutputRunner is like Runner, for commands whose output we need to read
+	// (crane digest).
+	OutputRunner shell.OutputRunner
+
 	// manualActionLogger logs to a buffer and is used by publish actions to log any manual
 	// actions that must be taken by the user even after a successful publish is completed.
 	// Get the log contents with ManualActionText()
@@ -132,7 +136,8 @@ type gcbPublishOptions struct {
 // NewGCBPublishOptions creates options and initializes loggers correctly
 func NewGCBPublishOptions() *gcbPublishOptions {
 	o := &gcbPublishOptions{
-		Runner: shell.Command,
+		Runner:       shell.Command,
+		OutputRunner: shell.Output,
 	}
 
 	o.manualActionLogger = log.New(&o.manualActionBuffer, "* ", 0)
@@ -542,7 +547,10 @@ func pushHelmChartOCI(ctx context.Context, o *gcbPublishOptions, rel *release.Un
 
 		// helm push tags the chart with the version from Chart.yaml, so build
 		// the reference from the same value.
-		chartRef := fmt.Sprintf("%s/%s:%s", o.PublishedHelmChartOCIRegistry, chart.Name(), chart.Version())
+		chartRef, err := digestRef(ctx, o, fmt.Sprintf("%s/%s:%s", o.PublishedHelmChartOCIRegistry, chart.Name(), chart.Version()))
+		if err != nil {
+			return err
+		}
 		if err := signAndVerify(chartRef); err != nil {
 			return err
 		}
@@ -556,12 +564,10 @@ func pushHelmChartOCI(ctx context.Context, o *gcbPublishOptions, rel *release.Un
 
 		destRef := fmt.Sprintf("%s/%s:%s", o.PublishedHelmChartOCIRegistry, chart.Name(), nonVVersion)
 		log.Printf("Copying chart %q to non-v-prefixed version: %s", chart.Name(), destRef)
+		// The copy gives the same digest a second tag. cosign stores the
+		// signature against the digest, so it covers both tags.
 		if err := runner(ctx, "", o.CranePath, "copy", chartRef, destRef); err != nil {
 			return fmt.Errorf("failed to copy chart tag for %q: %w", chart.Name(), err)
-		}
-
-		if err := signAndVerify(destRef); err != nil {
-			return err
 		}
 	}
 
@@ -668,6 +674,22 @@ func retry(ctx context.Context, f func() error) error {
 	return err
 }
 
+// digestRef asks the registry for the digest that tagRef points at, and
+// returns tagRef with the digest appended: "repo:tag@sha256:...". Tools given
+// such a reference use the digest and ignore the tag, so they act on the same
+// artifact even if the tag moves afterwards.
+func digestRef(ctx context.Context, o *gcbPublishOptions, tagRef string) (string, error) {
+	var digest string
+	if err := retry(ctx, func() error {
+		out, err := o.OutputRunner(ctx, "", o.CranePath, "digest", tagRef)
+		digest = strings.TrimSpace(out)
+		return err
+	}); err != nil {
+		return "", fmt.Errorf("failed to resolve the digest of %q: %w", tagRef, err)
+	}
+	return tagRef + "@" + digest, nil
+}
+
 func pushContainerImages(ctx context.Context, o *gcbPublishOptions, rel *release.Unpacked) error {
 	log.Printf("Pushing arch-specific docker images")
 
@@ -675,7 +697,20 @@ func pushContainerImages(ctx context.Context, o *gcbPublishOptions, rel *release
 		return fmt.Errorf("must set signing-kms-key or skip-signing in order to sign images")
 	}
 
+	// pushedContent holds a digest reference for everything we push, to sign
+	// at the end.
 	var pushedContent []string
+	recordPushed := func(tagRef string) error {
+		if o.SkipSigning {
+			return nil
+		}
+		ref, err := digestRef(ctx, o, tagRef)
+		if err != nil {
+			return err
+		}
+		pushedContent = append(pushedContent, ref)
+		return nil
+	}
 
 	for name, tars := range rel.ComponentImageBundles {
 		log.Printf("Pushing release images for component %q", name)
@@ -697,7 +732,9 @@ func pushContainerImages(ctx context.Context, o *gcbPublishOptions, rel *release
 			t.PublishedTag = imageTag
 
 			log.Printf("Pushed release image %q", imageTag)
-			pushedContent = append(pushedContent, imageTag)
+			if err := recordPushed(imageTag); err != nil {
+				return err
+			}
 
 			// Wait to avoid being rate limited by the registry
 			time.Sleep(registryWaitTime)
@@ -726,8 +763,10 @@ func pushContainerImages(ctx context.Context, o *gcbPublishOptions, rel *release
 			return err
 		}
 
-		pushedContent = append(pushedContent, manifestListName)
 		log.Printf("Pushed multi-arch manifest list %q", manifestListName)
+		if err := recordPushed(manifestListName); err != nil {
+			return err
+		}
 
 		// Wait to avoid being rate limited by the registry
 		time.Sleep(registryWaitTime)
