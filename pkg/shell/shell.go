@@ -39,3 +39,16 @@ func Command(ctx context.Context, workDir string, cmd string, args ...string) er
 
 	return c.Run()
 }
+
+// OutputRunner runs a command and returns what it wrote to stdout.
+type OutputRunner func(ctx context.Context, workDir string, cmd string, args ...string) (string, error)
+
+// Output runs a command and returns what it wrote to stdout. Stderr is
+// redirected like in Command.
+func Output(ctx context.Context, workDir string, cmd string, args ...string) (string, error) {
+	c := exec.CommandContext(ctx, cmd, args...)
+	c.Stderr = os.Stderr
+	c.Dir = workDir
+	out, err := c.Output()
+	return string(out), err
+}
