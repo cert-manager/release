@@ -109,12 +109,14 @@ Please report what you find, whether it works or not, in ${FEEDBACK_URL}."
 fi
 
 # has_ping NUMBER
-# Returns 0 (true) if any comment on the issue/PR already contains the release URL.
+# Returns 0 (true) if any comment on the issue/PR already links to the release.
+# Match the closing ")" of the Markdown link too: the v1.22.0 URL is a prefix of
+# the v1.22.0-beta.0 URL, so a bare substring match treats beta pings as final ones.
 has_ping() {
   local number="$1"
   local count
   count=$(gh api "repos/${REPO}/issues/${number}/comments?per_page=100" \
-    --jq "[.[] | select(.body | contains(\"${RELEASE_URL}\"))] | length")
+    --jq "[.[] | select(.body | contains(\"${RELEASE_URL})\"))] | length")
   [[ "$count" -gt 0 ]]
 }
 
