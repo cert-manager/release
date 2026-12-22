@@ -60,7 +60,13 @@ type shellCall struct {
 type recorder struct {
 	calls []shellCall
 	errs  []error
+	// pushOutput is what the fake "helm push" prints. It defaults to
+	// helmPushOutput.
+	pushOutput *string
 }
+
+// helmPushOutput is what "helm push" prints for the test chart.
+const helmPushOutput = "Pushed: quay.io/jetstack/charts/cert-manager:v1.99.0\nDigest: " + testDigest + "\n"
 
 func (r *recorder) run(_ context.Context, _ string, cmd string, args ...string) error {
 	idx := len(r.calls)
@@ -72,9 +78,13 @@ func (r *recorder) run(_ context.Context, _ string, cmd string, args ...string) 
 }
 
 // output is a fake shell.OutputRunner. It records the invocation like run
-// does, and prints testDigest the way "crane digest" would.
+// does, and prints what "helm push" would.
 func (r *recorder) output(ctx context.Context, workDir string, cmd string, args ...string) (string, error) {
-	return testDigest + "\n", r.run(ctx, workDir, cmd, args...)
+	out := helmPushOutput
+	if r.pushOutput != nil {
+		out = *r.pushOutput
+	}
+	return out, r.run(ctx, workDir, cmd, args...)
 }
 
 // writeChartTgz creates a minimal Helm chart tgz at the given path. The chart
@@ -160,9 +170,7 @@ func TestPushHelmChartOCI_VPrefixedVersion(t *testing.T) {
 		{cmd: testCranePath, args: []string{"version"}},
 		// 3. helm push
 		{cmd: testHelmPath, args: []string{"push", chartPath, ociURL}},
-		// 4. look up the digest of the pushed chart
-		{cmd: testCranePath, args: []string{"digest", vRef}},
-		// 5. cosign sign by digest
+		// 4. cosign sign by the digest that helm push reported
 		{cmd: testCosignPath, args: []string{
 			"sign",
 			"--key", testKMSKeyCosign,
@@ -171,7 +179,7 @@ func TestPushHelmChartOCI_VPrefixedVersion(t *testing.T) {
 			"--use-signing-config=false",
 			signedRef,
 		}},
-		// 6. cosign verify by digest
+		// 5. cosign verify by digest
 		{cmd: testCosignPath, args: []string{
 			"verify",
 			"--key", testKMSKeyCosign,
@@ -179,7 +187,7 @@ func TestPushHelmChartOCI_VPrefixedVersion(t *testing.T) {
 			"--insecure-ignore-tlog=true",
 			signedRef,
 		}},
-		// 7. crane copy the signed digest to the non-v tag
+		// 6. crane copy the signed digest to the non-v tag
 		{cmd: testCranePath, args: []string{"copy", signedRef, nonVRef}},
 	}, rec.calls)
 }
@@ -192,8 +200,8 @@ func TestPushHelmChartOCI_NonVPrefixedVersion(t *testing.T) {
 	require.NoError(t, pushHelmChartOCI(t.Context(), o, rel))
 
 	// Without a v prefix we should NOT see a crane copy.
-	// Expect: helm version, crane version, helm push, crane digest, cosign sign, cosign verify.
-	require.Len(t, rec.calls, 6)
+	// Expect: helm version, crane version, helm push, cosign sign, cosign verify.
+	require.Len(t, rec.calls, 5)
 	for _, c := range rec.calls {
 		assert.NotContains(t, c.args, "copy")
 	}
@@ -214,7 +222,6 @@ func TestPushHelmChartOCI_SkipSigning(t *testing.T) {
 		{cmd: testHelmPath, args: []string{"version"}},
 		{cmd: testCranePath, args: []string{"version"}},
 		{cmd: testHelmPath, args: []string{"push", rel.Charts[0].Path(), "oci://" + testOCIRegistry}},
-		{cmd: testCranePath, args: []string{"digest", vRef}},
 		{cmd: testCranePath, args: []string{"copy", vRef + "@" + testDigest, nonVRef}},
 	}, rec.calls)
 }
@@ -261,18 +268,64 @@ func TestPushHelmChartOCI_PushFails(t *testing.T) {
 	assert.Len(t, rec.calls, 3)
 }
 
-func TestPushHelmChartOCI_DigestLookupFails(t *testing.T) {
-	// helm version OK, crane version OK, helm push OK, every crane digest fails.
-	lookupFailed := errors.New("lookup failed")
-	rec := &recorder{errs: []error{nil, nil, nil, lookupFailed, lookupFailed, lookupFailed, lookupFailed, lookupFailed}}
+func TestPushHelmChartOCI_PushReportsNoDigest(t *testing.T) {
+	out := "Pushed: quay.io/jetstack/charts/cert-manager:v1.99.0\n"
+	rec := &recorder{pushOutput: &out}
 	o := newTestPublishOptions(rec)
 	rel := newTestRelease(t, testReleaseVersion, true)
 
-	require.ErrorIs(t, pushHelmChartOCI(t.Context(), o, rel), lookupFailed)
-	// Without a digest we must not sign or copy anything.
-	for _, c := range rec.calls {
-		assert.NotEqual(t, testCosignPath, c.cmd)
-		assert.NotContains(t, c.args, "copy")
+	require.ErrorContains(t, pushHelmChartOCI(t.Context(), o, rel), "report one digest")
+	// Without a digest we must not sign or copy anything: helm version,
+	// crane version and helm push are the only calls.
+	assert.Len(t, rec.calls, 3)
+}
+
+// TestPushedRef checks that we find the digest in what each push command
+// prints. The docker push, docker manifest push and helm push cases use the
+// output of docker 29.10.2 and helm v4.2.3 pushing to a local registry.
+func TestPushedRef(t *testing.T) {
+	const (
+		ref    = "quay.io/jetstack/cert-manager-controller:v1.99.0"
+		other  = "sha256:5166b66509b5ed7f7efee00086f349885b072eed6b0611caf746032b484bf97c"
+		other2 = "sha256:40fd7742f88e8467f13753323a8374a6a52facffbc0914d2fa6808808eb14f3b"
+	)
+	tests := map[string]struct {
+		output  string
+		wantErr bool
+	}{
+		"docker push": {
+			output: "The push refers to repository [quay.io/jetstack/cert-manager-controller]\n" +
+				"3507070a3539: Pushed\n" +
+				"44136fa355b3: Layer already exists\n" +
+				"v1.99.0: digest: " + testDigest + " size: 855\n",
+		},
+		// docker manifest push also reports the digests of the images in the
+		// list. Only the last line is the digest of the list.
+		"docker manifest push": {
+			output: "Pushed ref quay.io/jetstack/cert-manager-controller@" + other + " with digest: " + other + "\n" +
+				"Pushed ref quay.io/jetstack/cert-manager-controller@" + other2 + " with digest: " + other2 + "\n" +
+				testDigest + "\n",
+		},
+		"helm push": {output: helmPushOutput},
+		"helm push with underscore warning": {
+			output: helmPushOutput + "quay.io/jetstack/charts/cert-manager:v1.99.0_1 contains an underscore.\n\nOCI artifact references do not support the plus sign.\n",
+		},
+		"no output":          {output: "", wantErr: true},
+		"no digest":          {output: "Pushed: quay.io/jetstack/charts/cert-manager:v1.99.0\n", wantErr: true},
+		"short digest":       {output: "Digest: sha256:0123\n", wantErr: true},
+		"two digests":        {output: helmPushOutput + "Digest: " + other + "\n", wantErr: true},
+		"digest inside line": {output: "error: " + testDigest + " not found\n", wantErr: true},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			got, err := pushedRef(ref, tc.output)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, ref+"@"+testDigest, got)
+		})
 	}
 }
 
@@ -299,7 +352,7 @@ func TestPushHelmChartOCI_ChartWithoutProv(t *testing.T) {
 	require.NoError(t, pushHelmChartOCI(t.Context(), o, rel))
 
 	// Same command count as the v-prefixed test: missing .prov is a warning, not a hard failure.
-	assert.Len(t, rec.calls, 7)
+	assert.Len(t, rec.calls, 6)
 }
 
 func TestNewGCBPublishOptionsHasDefaultRunner(t *testing.T) {

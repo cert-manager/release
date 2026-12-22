@@ -23,6 +23,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -122,7 +123,7 @@ type gcbPublishOptions struct {
 	Runner shell.Runner
 
 	// OutputRunner is like Runner, for commands whose output we need to read
-	// (crane digest).
+	// (helm push).
 	OutputRunner shell.OutputRunner
 
 	// manualActionLogger logs to a buffer and is used by publish actions to log any manual
@@ -541,13 +542,14 @@ func pushHelmChartOCI(ctx context.Context, o *gcbPublishOptions, rel *release.Un
 
 		// Push chart to OCI registry (helm automatically pushes .prov if it exists)
 		log.Printf("Pushing chart %q to %s", chart.Name(), ociURL)
-		if err := runner(ctx, "", o.HelmPath, "push", chart.Path(), ociURL); err != nil {
+		pushOutput, err := o.OutputRunner(ctx, "", o.HelmPath, "push", chart.Path(), ociURL)
+		if err != nil {
 			return fmt.Errorf("failed to push chart %q to OCI registry: %w", chart.Name(), err)
 		}
 
 		// helm push tags the chart with the version from Chart.yaml, so build
 		// the reference from the same value.
-		chartRef, err := digestRef(ctx, o, fmt.Sprintf("%s/%s:%s", o.PublishedHelmChartOCIRegistry, chart.Name(), chart.Version()))
+		chartRef, err := pushedRef(fmt.Sprintf("%s/%s:%s", o.PublishedHelmChartOCIRegistry, chart.Name(), chart.Version()), pushOutput)
 		if err != nil {
 			return err
 		}
@@ -674,20 +676,24 @@ func retry(ctx context.Context, f func() error) error {
 	return err
 }
 
-// digestRef asks the registry for the digest that tagRef points at, and
-// returns tagRef with the digest appended: "repo:tag@sha256:...". Tools given
-// such a reference use the digest and ignore the tag, so they act on the same
-// artifact even if the tag moves afterwards.
-func digestRef(ctx context.Context, o *gcbPublishOptions, tagRef string) (string, error) {
-	var digest string
-	if err := retry(ctx, func() error {
-		out, err := o.OutputRunner(ctx, "", o.CranePath, "digest", tagRef)
-		digest = strings.TrimSpace(out)
-		return err
-	}); err != nil {
-		return "", fmt.Errorf("failed to resolve the digest of %q: %w", tagRef, err)
+// pushedDigestRE matches the line on which a push command reports the digest
+// of what it pushed:
+//
+//	docker push:          "v1.2.3: digest: sha256:... size: 1234"
+//	docker manifest push: "sha256:..."
+//	helm push:            "Digest: sha256:..."
+var pushedDigestRE = regexp.MustCompile(`(?m)^(?:Digest: |\S+: digest: )?(sha256:[0-9a-f]{64})(?: size: \d+)?$`)
+
+// pushedRef returns tagRef with the digest that the push command reported
+// appended: "repo:tag@sha256:...". Tools given such a reference use the digest
+// and ignore the tag, so they act on the artifact we pushed even if the tag
+// has moved since. pushOutput is what the push of tagRef wrote to stdout.
+func pushedRef(tagRef, pushOutput string) (string, error) {
+	matches := pushedDigestRE.FindAllStringSubmatch(pushOutput, -1)
+	if len(matches) != 1 {
+		return "", fmt.Errorf("expected the push of %q to report one digest, found %d", tagRef, len(matches))
 	}
-	return tagRef + "@" + digest, nil
+	return tagRef + "@" + matches[0][1], nil
 }
 
 func pushContainerImages(ctx context.Context, o *gcbPublishOptions, rel *release.Unpacked) error {
@@ -700,11 +706,11 @@ func pushContainerImages(ctx context.Context, o *gcbPublishOptions, rel *release
 	// pushedContent holds a digest reference for everything we push, to sign
 	// at the end.
 	var pushedContent []string
-	recordPushed := func(tagRef string) error {
+	recordPushed := func(tagRef, pushOutput string) error {
 		if o.SkipSigning {
 			return nil
 		}
-		ref, err := digestRef(ctx, o, tagRef)
+		ref, err := pushedRef(tagRef, pushOutput)
 		if err != nil {
 			return err
 		}
@@ -723,7 +729,11 @@ func pushContainerImages(ctx context.Context, o *gcbPublishOptions, rel *release
 				return err
 			}
 
-			if err := retry(ctx, func() error { return docker.Push(ctx, imageTag) }); err != nil {
+			var pushOutput string
+			if err := retry(ctx, func() (err error) {
+				pushOutput, err = docker.Push(ctx, imageTag)
+				return err
+			}); err != nil {
 				return err
 			}
 
@@ -732,7 +742,7 @@ func pushContainerImages(ctx context.Context, o *gcbPublishOptions, rel *release
 			t.PublishedTag = imageTag
 
 			log.Printf("Pushed release image %q", imageTag)
-			if err := recordPushed(imageTag); err != nil {
+			if err := recordPushed(imageTag, pushOutput); err != nil {
 				return err
 			}
 
@@ -759,12 +769,16 @@ func pushContainerImages(ctx context.Context, o *gcbPublishOptions, rel *release
 	log.Printf("Pushing all multi-arch manifest lists")
 	for _, manifestListName := range builtManifestLists {
 		log.Printf("Pushing manifest list %q", manifestListName)
-		if err := retry(ctx, func() error { return docker.PushManifestList(ctx, manifestListName) }); err != nil {
+		var pushOutput string
+		if err := retry(ctx, func() (err error) {
+			pushOutput, err = docker.PushManifestList(ctx, manifestListName)
+			return err
+		}); err != nil {
 			return err
 		}
 
 		log.Printf("Pushed multi-arch manifest list %q", manifestListName)
-		if err := recordPushed(manifestListName); err != nil {
+		if err := recordPushed(manifestListName, pushOutput); err != nil {
 			return err
 		}
 
