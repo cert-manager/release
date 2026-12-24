@@ -17,10 +17,12 @@ limitations under the License.
 package cosign
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 
+	"github.com/cert-manager/release/pkg/shell"
 	"github.com/cert-manager/release/pkg/sign"
 )
 
@@ -51,7 +53,7 @@ func TestVerifyBlobArgs(t *testing.T) {
 
 const (
 	testKeyCosign = "gcpkms://projects/proj/locations/loc/keyRings/ring/cryptoKeys/key/versions/1"
-	testContainer = "quay.io/jetstack/charts/cert-manager:v1.99.0"
+	testContainer = "quay.io/jetstack/charts/cert-manager:v1.99.0@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 )
 
 func TestSignArgs(t *testing.T) {
@@ -73,4 +75,36 @@ func TestVerifyArgs(t *testing.T) {
 		"--insecure-ignore-tlog=true",
 		testContainer,
 	}, verifyArgs(testContainer, testKey(t)))
+}
+
+// TestSignAndVerifyRequireDigest checks that cosign is only run for references
+// that identify the artifact by digest.
+func TestSignAndVerifyRequireDigest(t *testing.T) {
+	const digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	tests := map[string]bool{
+		"quay.io/jetstack/cert-manager-controller@" + digest:         true,
+		"quay.io/jetstack/cert-manager-controller:v1.99.0@" + digest: true,
+		"quay.io/jetstack/cert-manager-controller:v1.99.0":           false,
+		"quay.io/jetstack/cert-manager-controller":                   false,
+		"quay.io/jetstack/cert-manager-controller:v1.99.0@":          false,
+		"quay.io/jetstack/cert-manager-controller@sha256:0123":       false,
+		"quay.io/jetstack/cert-manager-controller@" + digest + ":v1": false,
+	}
+	for ref, wantRun := range tests {
+		for name, f := range map[string]func(context.Context, shell.Runner, string, string, sign.GCPKMSKey) error{
+			"sign":   Sign,
+			"verify": Verify,
+		} {
+			t.Run(name+" "+ref, func(t *testing.T) {
+				ran := false
+				runner := func(context.Context, string, string, ...string) error {
+					ran = true
+					return nil
+				}
+				err := f(t.Context(), runner, "cosign", ref, testKey(t))
+				assert.Equal(t, wantRun, ran)
+				assert.Equal(t, wantRun, err == nil, "error: %v", err)
+			})
+		}
+	}
 }

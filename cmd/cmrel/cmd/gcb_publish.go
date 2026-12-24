@@ -23,6 +23,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -121,6 +122,10 @@ type gcbPublishOptions struct {
 	// actually shelling out (and, importantly, to avoid hitting the KMS API).
 	Runner shell.Runner
 
+	// OutputRunner is like Runner, for commands whose output we need to read
+	// (helm push).
+	OutputRunner shell.OutputRunner
+
 	// manualActionLogger logs to a buffer and is used by publish actions to log any manual
 	// actions that must be taken by the user even after a successful publish is completed.
 	// Get the log contents with ManualActionText()
@@ -132,7 +137,8 @@ type gcbPublishOptions struct {
 // NewGCBPublishOptions creates options and initializes loggers correctly
 func NewGCBPublishOptions() *gcbPublishOptions {
 	o := &gcbPublishOptions{
-		Runner: shell.Command,
+		Runner:       shell.Command,
+		OutputRunner: shell.Output,
 	}
 
 	o.manualActionLogger = log.New(&o.manualActionBuffer, "* ", 0)
@@ -536,13 +542,17 @@ func pushHelmChartOCI(ctx context.Context, o *gcbPublishOptions, rel *release.Un
 
 		// Push chart to OCI registry (helm automatically pushes .prov if it exists)
 		log.Printf("Pushing chart %q to %s", chart.Name(), ociURL)
-		if err := runner(ctx, "", o.HelmPath, "push", chart.Path(), ociURL); err != nil {
+		pushOutput, err := o.OutputRunner(ctx, "", o.HelmPath, "push", chart.Path(), ociURL)
+		if err != nil {
 			return fmt.Errorf("failed to push chart %q to OCI registry: %w", chart.Name(), err)
 		}
 
 		// helm push tags the chart with the version from Chart.yaml, so build
 		// the reference from the same value.
-		chartRef := fmt.Sprintf("%s/%s:%s", o.PublishedHelmChartOCIRegistry, chart.Name(), chart.Version())
+		chartRef, err := pushedRef(fmt.Sprintf("%s/%s:%s", o.PublishedHelmChartOCIRegistry, chart.Name(), chart.Version()), pushOutput)
+		if err != nil {
+			return err
+		}
 		if err := signAndVerify(chartRef); err != nil {
 			return err
 		}
@@ -556,12 +566,10 @@ func pushHelmChartOCI(ctx context.Context, o *gcbPublishOptions, rel *release.Un
 
 		destRef := fmt.Sprintf("%s/%s:%s", o.PublishedHelmChartOCIRegistry, chart.Name(), nonVVersion)
 		log.Printf("Copying chart %q to non-v-prefixed version: %s", chart.Name(), destRef)
+		// The copy gives the same digest a second tag. cosign stores the
+		// signature against the digest, so it covers both tags.
 		if err := runner(ctx, "", o.CranePath, "copy", chartRef, destRef); err != nil {
 			return fmt.Errorf("failed to copy chart tag for %q: %w", chart.Name(), err)
-		}
-
-		if err := signAndVerify(destRef); err != nil {
-			return err
 		}
 	}
 
@@ -668,6 +676,26 @@ func retry(ctx context.Context, f func() error) error {
 	return err
 }
 
+// pushedDigestRE matches the line on which a push command reports the digest
+// of what it pushed:
+//
+//	docker push:          "v1.2.3: digest: sha256:... size: 1234"
+//	docker manifest push: "sha256:..."
+//	helm push:            "Digest: sha256:..."
+var pushedDigestRE = regexp.MustCompile(`(?m)^(?:Digest: |\S+: digest: )?(sha256:[0-9a-f]{64})(?: size: \d+)?$`)
+
+// pushedRef returns tagRef with the digest that the push command reported
+// appended: "repo:tag@sha256:...". Tools given such a reference use the digest
+// and ignore the tag, so they act on the artifact we pushed even if the tag
+// has moved since. pushOutput is what the push of tagRef wrote to stdout.
+func pushedRef(tagRef, pushOutput string) (string, error) {
+	matches := pushedDigestRE.FindAllStringSubmatch(pushOutput, -1)
+	if len(matches) != 1 {
+		return "", fmt.Errorf("expected the push of %q to report one digest, found %d", tagRef, len(matches))
+	}
+	return tagRef + "@" + matches[0][1], nil
+}
+
 func pushContainerImages(ctx context.Context, o *gcbPublishOptions, rel *release.Unpacked) error {
 	log.Printf("Pushing arch-specific docker images")
 
@@ -675,7 +703,20 @@ func pushContainerImages(ctx context.Context, o *gcbPublishOptions, rel *release
 		return fmt.Errorf("must set signing-kms-key or skip-signing in order to sign images")
 	}
 
+	// pushedContent holds a digest reference for everything we push, to sign
+	// at the end.
 	var pushedContent []string
+	recordPushed := func(tagRef, pushOutput string) error {
+		if o.SkipSigning {
+			return nil
+		}
+		ref, err := pushedRef(tagRef, pushOutput)
+		if err != nil {
+			return err
+		}
+		pushedContent = append(pushedContent, ref)
+		return nil
+	}
 
 	for name, tars := range rel.ComponentImageBundles {
 		log.Printf("Pushing release images for component %q", name)
@@ -688,7 +729,11 @@ func pushContainerImages(ctx context.Context, o *gcbPublishOptions, rel *release
 				return err
 			}
 
-			if err := retry(ctx, func() error { return docker.Push(ctx, imageTag) }); err != nil {
+			var pushOutput string
+			if err := retry(ctx, func() (err error) {
+				pushOutput, err = docker.Push(ctx, imageTag)
+				return err
+			}); err != nil {
 				return err
 			}
 
@@ -697,7 +742,9 @@ func pushContainerImages(ctx context.Context, o *gcbPublishOptions, rel *release
 			t.PublishedTag = imageTag
 
 			log.Printf("Pushed release image %q", imageTag)
-			pushedContent = append(pushedContent, imageTag)
+			if err := recordPushed(imageTag, pushOutput); err != nil {
+				return err
+			}
 
 			// Wait to avoid being rate limited by the registry
 			time.Sleep(registryWaitTime)
@@ -722,12 +769,18 @@ func pushContainerImages(ctx context.Context, o *gcbPublishOptions, rel *release
 	log.Printf("Pushing all multi-arch manifest lists")
 	for _, manifestListName := range builtManifestLists {
 		log.Printf("Pushing manifest list %q", manifestListName)
-		if err := retry(ctx, func() error { return docker.PushManifestList(ctx, manifestListName) }); err != nil {
+		var pushOutput string
+		if err := retry(ctx, func() (err error) {
+			pushOutput, err = docker.PushManifestList(ctx, manifestListName)
+			return err
+		}); err != nil {
 			return err
 		}
 
-		pushedContent = append(pushedContent, manifestListName)
 		log.Printf("Pushed multi-arch manifest list %q", manifestListName)
+		if err := recordPushed(manifestListName, pushOutput); err != nil {
+			return err
+		}
 
 		// Wait to avoid being rate limited by the registry
 		time.Sleep(registryWaitTime)

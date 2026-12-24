@@ -18,8 +18,10 @@ package shell
 
 import (
 	"context"
+	"io"
 	"os"
 	"os/exec"
+	"strings"
 )
 
 // Runner runs a command. Command is the real implementation; tests can
@@ -38,4 +40,19 @@ func Command(ctx context.Context, workDir string, cmd string, args ...string) er
 	c.Dir = workDir
 
 	return c.Run()
+}
+
+// OutputRunner runs a command and returns what it wrote to stdout.
+type OutputRunner func(ctx context.Context, workDir string, cmd string, args ...string) (string, error)
+
+// Output runs a command like Command does, and also returns what the command
+// wrote to stdout.
+func Output(ctx context.Context, workDir string, cmd string, args ...string) (string, error) {
+	var stdout strings.Builder
+	c := exec.CommandContext(ctx, cmd, args...)
+	c.Stdout = io.MultiWriter(os.Stdout, &stdout)
+	c.Stderr = os.Stderr
+	c.Dir = workDir
+	err := c.Run()
+	return stdout.String(), err
 }

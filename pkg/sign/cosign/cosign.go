@@ -18,14 +18,31 @@ package cosign
 
 import (
 	"context"
+	"fmt"
+	"regexp"
 
 	"github.com/cert-manager/release/pkg/shell"
 	"github.com/cert-manager/release/pkg/sign"
 )
 
+var digestRefRE = regexp.MustCompile(`@sha256:[0-9a-f]{64}$`)
+
+// requireDigest returns an error unless ref identifies an artifact by digest.
+// cosign resolves a tag when it runs, so a tag-only reference could sign or
+// verify a different artifact from the one we pushed.
+func requireDigest(ref string) error {
+	if !digestRefRE.MatchString(ref) {
+		return fmt.Errorf("refusing to pass %q to cosign: the reference must end with @sha256:<digest>", ref)
+	}
+	return nil
+}
+
 // Sign calls out to cosign to sign the image or chart at ref using the provided
-// GCP KMS key.
+// GCP KMS key. ref must identify the artifact by digest.
 func Sign(ctx context.Context, runner shell.Runner, cosignPath, ref string, key sign.GCPKMSKey) error {
+	if err := requireDigest(ref); err != nil {
+		return err
+	}
 	return runner(ctx, "", cosignPath, signArgs(ref, key)...)
 }
 
@@ -65,7 +82,11 @@ func signArgs(ref string, key sign.GCPKMSKey) []string {
 }
 
 // Verify calls out to cosign to check the signature that Sign made for ref.
+// ref must identify the artifact by digest.
 func Verify(ctx context.Context, runner shell.Runner, cosignPath, ref string, key sign.GCPKMSKey) error {
+	if err := requireDigest(ref); err != nil {
+		return err
+	}
 	return runner(ctx, "", cosignPath, verifyArgs(ref, key)...)
 }
 
