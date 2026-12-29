@@ -15,13 +15,16 @@
 
 # ping-release-prs.sh
 #
-# For each PR number given, checks whether a ping referencing the specified
+# For each PR in the release, checks whether a ping referencing the specified
 # release has already been posted. If not, posts one. Also follows
 # closing-issue links and pings those reporters where not yet done.
 #
+# By default the PRs are the ones listed in the GitHub release description.
+# Pass PR numbers to ping a different set.
+#
 # Cherry-pick PRs ("cherry-pick of #N" in the body) are resolved to the
-# original PR, so for a patch release you pass the release-branch PR numbers
-# from the release notes and the pings land on the original PR and its issues.
+# original PR. A patch release lists its release-branch PRs, and the pings
+# land on the original PR and its issues.
 #
 # Self-reported issues (where the issue reporter is the same as the PR author)
 # are skipped, because the reporter is already mentioned on the PR.
@@ -34,6 +37,8 @@
 # skipped.
 #
 # Usage:
+#   ping-release-prs.sh --release v1.21.0-beta.0 --dry-run
+#   ping-release-prs.sh --release v1.21.0-beta.0
 #   ping-release-prs.sh --release v1.21.0-beta.0 PR1 PR2 ...
 #   ping-release-prs.sh --release v1.21.0-beta.0 --repo cert-manager/cert-manager PR1 PR2 ...
 #   ping-release-prs.sh --release v1.21.0-beta.0 --dry-run PR1 PR2 ...
@@ -52,7 +57,9 @@ FEEDBACK_URL=""
 
 usage() {
   cat <<EOF
-Usage: $0 --release VERSION [--repo OWNER/REPO] [--dry-run] [--feedback-url URL] [--skip-authors USER,...] PR...
+Usage: $0 --release VERSION [--repo OWNER/REPO] [--dry-run] [--feedback-url URL] [--skip-authors USER,...] [PR...]
+
+  PR...               PR numbers to ping; default: the PRs in the GitHub release description
 
   --release VERSION   Release tag to reference (e.g. v1.21.0-beta.0)
   --repo OWNER/REPO   GitHub repository (default: cert-manager/cert-manager)
@@ -81,19 +88,29 @@ if [[ -z "$RELEASE" ]]; then
   usage
 fi
 
-if [[ $# -eq 0 ]]; then
-  echo "Error: at least one PR number is required" >&2
-  usage
-fi
-
 RELEASE_URL="https://github.com/${REPO}/releases/tag/${RELEASE}"
 ORG="${REPO%%/*}"
 
 # Fail early if the release does not exist, and pick the wording to match.
-if [[ "$(gh release view "$RELEASE" --repo "$REPO" --json isPrerelease --jq .isPrerelease)" == "true" ]]; then
+release_json=$(gh release view "$RELEASE" --repo "$REPO" --json isPrerelease,body)
+if [[ "$(jq -r .isPrerelease <<<"$release_json")" == "true" ]]; then
   RELEASE_KIND="pre-release"
 else
   RELEASE_KIND="release"
+fi
+
+# With no PR numbers given, take them from the GitHub release description,
+# where each changelog entry ends with "(#1234, @author)".
+if [[ $# -eq 0 ]]; then
+  mapfile -t prs < <(jq -r .body <<<"$release_json" \
+    | grep -oE '\(#[0-9]+, @[A-Za-z0-9-]+(\[bot\])?\)' \
+    | sed -E 's/^\(#([0-9]+),.*/\1/' | sort -un)
+  if [[ ${#prs[@]} -eq 0 ]]; then
+    echo "Error: no \"(#1234, @author)\" entries in the ${RELEASE} release description; pass the PR numbers instead" >&2
+    exit 1
+  fi
+  echo "Found ${#prs[@]} PRs in the ${RELEASE} release description."
+  set -- "${prs[@]}"
 fi
 
 EXTRA=""
