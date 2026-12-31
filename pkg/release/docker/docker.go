@@ -32,9 +32,10 @@ func Tag(ctx context.Context, image string, newTag string) error {
 	return shell.Command(ctx, "", "docker", "tag", image, newTag)
 }
 
-// Push runs 'docker push' with the given image name
-func Push(ctx context.Context, image string) error {
-	return shell.Command(ctx, "", "docker", "push", image)
+// Push runs 'docker push' with the given image name. It returns what the
+// command printed, which includes the digest of the pushed image.
+func Push(ctx context.Context, image string) (string, error) {
+	return shell.Output(ctx, "", "docker", "push", image)
 }
 
 // CreateManifestList creates a docker manifest list; see the `docker manifest create`
@@ -56,7 +57,8 @@ func AnnotateManifestList(ctx context.Context, manifestName, imageName, os, arch
 }
 
 // PushManifestList pushes a docker manifest list; see the `docker manifest push`
-// command's `--help` for more information
-func PushManifestList(ctx context.Context, name string) error {
-	return shell.Command(ctx, "", "docker", "manifest", "push", name)
+// command's `--help` for more information. It returns what the command
+// printed, which includes the digest of the pushed manifest list.
+func PushManifestList(ctx context.Context, name string) (string, error) {
+	return shell.Output(ctx, "", "docker", "manifest", "push", name)
 }
